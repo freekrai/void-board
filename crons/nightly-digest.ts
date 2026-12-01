@@ -1,6 +1,7 @@
 import { defineScheduled } from 'void';
 import { sendEmail } from 'void/email';
 import { logger } from 'void/log';
+import { EMAIL_FROM } from '../src/email-sender';
 import { buildDigest, listMemberships, loadActivity } from '../src/lib/digest';
 
 // 07:00 UTC every day.
@@ -22,8 +23,9 @@ export default defineScheduled(async (controller) => {
   for (const member of byMember.values()) {
     const digest = buildDigest(member, member.boards.map((id) => activity.get(id)!).filter(Boolean), now);
     if (!digest) continue;
-    // In development this lands in Void's local inbox (/__void/inbox), not a real mailbox.
-    const result = await sendEmail({ to: digest.to, subject: digest.subject, text: digest.text });
+    // In development this lands in Void's local inbox (/__void/inbox), not a real
+    // mailbox. `from` is explicit: config.email.from isn't applied in unit tests.
+    const result = await sendEmail({ from: EMAIL_FROM, to: digest.to, subject: digest.subject, text: digest.text });
     if (result.ok) sent++;
     else logger.error('digest.failed', { to: digest.to, result: JSON.stringify(result) });
   }

@@ -541,3 +541,125 @@ I read the plugin source (`node_modules/void/dist/index.mjs`, `shouldBindWorkers
 
 - Any real Workers AI call, model availability, streaming frame format, latency, or neuron cost.
 - A platform-originated `UsageLimit` (only my own quota threw one).
+
+---
+
+## ch21: test, ship, operate
+
+### Tests (Vitest 5.1.2, plain `vitest`, not Vite+)
+
+`npm test` → **7 files, 44 tests, ~0.5 s**:
+
+| File | What it covers |
+| --- | --- |
+| `tests/datastar.test.ts` (15) | SSE framing, multi-line prefixing, CRLF, the naive-frame failure, signals, `redirect()` escaping, `readSignals` |
+| `tests/sse-reader.test.ts` (3) | upstream SSE parsing, cancel on early exit, abort during a pending read |
+| `tests/attachments.test.ts` (6) | upload checks, previews (PNG size, text, PDF pages), magic-byte sniffing |
+| `tests/digest.test.ts` (2) | `buildDigest` |
+| `tests/ai.test.ts` (5) | fake summarizer; Workers AI provider with `void/ai` mocked; `UsageLimit` passes through |
+| `tests/handlers.test.ts` (11) | real route modules on a Hono app: create card (escaping, patches, `notifyBoard`), validation error, non-member 404, signed-out 303, move + `withValidator` 400, upload → R2 + D1 + queue, disallowed type, queue consumer (ready / failed), sign-in (normalised email, Better Auth error) |
+| `tests/cron.test.ts` (2) | digest cron with the **real** `sendEmail` captured by `createEmailTestHarness` from `void/email/testing` |
+
+How the handler tests work (all quotable, in `tests/helpers/`):
+
+- **`void/db`** → `vi.mock('void/db', async () => ({ ...(await vi.importActual('drizzle-orm')), db: proxyToTestDb }))`. The test DB is Drizzle on **in-memory better-sqlite3 with the app's real migration SQL applied** (`tests/helpers/test-db.ts`), so queries, constraints and foreign keys run for real. D1's `db.batch()` doesn't exist on better-sqlite3, so the helper adds a sequential stand-in. `drizzle-orm@0.45.4` and `better-sqlite3@13.2.0` are pinned as devDependencies to match what void itself installs.
+- **`void/storage`, `void/queues`** → small in-memory fakes via `vi.mock`, as in Void's testing guide.
+- **`void/auth` isn't mocked at all.** `requireAuth` only reads `c.get('user')` and `getAuth` reads `c.get('__voidAuth')`, so `tests/helpers/app.ts` mounts route exports on a bare `new Hono()` behind a middleware that sets those two values. `defineHandler(fn)` with one argument is the identity function (`node_modules/void/dist/handler-*.mjs`), so route exports can be passed straight to `app.on(method, path, ...)`. `withValidator` handlers still validate.
+- The live-feed notifier is mocked at our own module (`../src/lib/live/notify`), because Durable Objects don't exist in Node.
+- Queue consumers and crons are plain default exports: call them with a fake batch (`{ messages: [{ body, attempts, ack, retry }] }`) or a fake controller (`{ cron, scheduledTime }`).
+
+### Build
+
+`npm run build` → `.cloudflare/output/v1/workers/default/`. Worker `index.js` 992 KB (243 KB gzip). Bindings in `worker.config.json`: `DB` (D1), `STORAGE` (R2), `QUEUE_ATTACHMENTS`, `BOARD_FEED` and `SUMMARY_QUOTA` (SQLite Durable Objects), `ASSETS`. Triggers: cron `0 7 * * *` and the `attachments` queue consumer. Flags: `nodejs_compat`. `npm run check` (typecheck + test + build) passes.
+
+### `vite preview` of the production build
+
+- Without `BETTER_AUTH_SECRET`, **every** route returns 500, including the public home page, with `Error: auth: Missing Better Auth secret. Set BETTER_AUTH_SECRET.` (the auth middleware runs on every request).
+- `BETTER_AUTH_SECRET=... npx vite preview` (a **shell** variable) did **not** reach the Worker. Still 500.
+- `BETTER_AUTH_SECRET=<hex>` in the root **`.env`** worked: home 200, sign-in (seeded user) and sign-up OK, board creation, the live stream (6 snapshot patches) and card creation all worked. Preview uses the **same local D1** as dev.
+- `/__void/scheduled` in preview returns 401, as documented ("unavailable in `vite preview`").
+
+### Gotchas
+
+1. **`email.from` from `void.config.ts` isn't applied under Vitest.** The cron test's real `sendEmail` returned `INVALID_FROM: email: 'from' is required. Set it explicitly or deploy via Void so the platform-injected __VOID_PROJECT_SLUG and __VOID_EMAIL_DOMAIN can default it...`. In dev the plugin injects it. Fix: `src/email-sender.ts` exports `EMAIL_FROM` (no imports), used by both `void.config.ts` and the cron's `sendEmail({ from: EMAIL_FROM, ... })`.
+2. `createEmailTestHarness` stores `to` as `[{ email }]` objects, not strings.
+3. Vitest loads `voidPlugin()` from `vite.config.ts`, so a test run also prints `[void] AI requires authentication...`. Harmless.
+4. `better-sqlite3` has no bundled types. Added `@types/better-sqlite3@9.6.0`.
+5. Pinned Durable State names (`name: 'board-feed'`, `name: 'summary-quota'`, the values `void info` suggested). Because they equal the inferred names, the class names, bindings and `void.lock.json` didn't change, and the local feed kept its state (seq continued and replay still worked).
+6. Shell env vs `.env`: the docs say "shell values override" `.env` for local tooling, but for the preview Worker's runtime env only `.env` worked.
+
+### Production checklist
+
+- [ ] **Sender address:** change `EMAIL_FROM` in `src/email-sender.ts` to an address on a domain in your Cloudflare account. Run `npx void email setup --platform cloudflare`. Email sending to arbitrary users needs Workers Paid (per Void's docs). Without setup, `sendEmail` returns `BINDING_MISSING` and the cron logs `digest.failed` without crashing.
+- [ ] **Migrations committed and drift-free:** `npx void db generate` prints `No schema changes, nothing to migrate` (verified). Auth tables are in the same migration.
+- [ ] **`void.lock.json` committed** (Durable Object bindings + migration tags). Never reorder or delete its DO migration entries after a deploy.
+- [ ] **Durable State names pinned** (done) before the first deploy.
+- [ ] **Secrets:** `BETTER_AUTH_SECRET` is created by `void deploy` if missing. `AI_PROVIDER` defaults to `fake`. To use Workers AI: `npx void secret put AI_PROVIDER` (value `workers-ai`).
+- [ ] **D1 read replication:** leave it off (the default for new databases). The board's read-after-write and live-update patterns assume primary reads. If you enable it, carry bookmarks (Void's D1 guide).
+- [ ] **Auth rate limits:** Void applies Better Auth's defaults on Cloudflare (3 sign-ins / 10 s / IP per Worker instance). Consider `rateLimit: { storage: 'database' }` in `auth.ts` + `void db generate` for a shared count.
+- [ ] **trustedOrigins:** the defaults (same origin) are right for this app. Add origins only if another frontend posts to it.
+- [ ] **Uploads:** the 5 MB cap is enforced in the handler. R2 objects of a deleted *board* are orphaned (cards clean up their own). Add a sweep before this matters.
+- [ ] **Queues:** no dead-letter queue. The consumer marks rows `failed` on the last attempt (done).
+- [ ] **Live streams:** 5-minute server-side close plus Datastar `retry: 'always'`. Watch Durable Object duration costs (streams keep the board's object awake).
+- [ ] **CPU limits:** the heaviest request is `columnPatches` per live viewer. Measure before raising `worker.limits.cpu_ms`.
+- [ ] **Bundle size:** 243 KB gzip, well under the Workers limits.
+- [ ] **Logs:** structured `void/log` lines: `live.open/close/error`, `attachment.*`, `digest.*`, `summary.*`.
+
+### Deploy procedure (documented, NOT executed)
+
+Nothing below was run. Commands come from `node_modules/void/docs/reference/cli/deploy.md`, `guide/deployment.md`, `reference/cli/database.md` and `integrations/cloudflare.md` for void 1.12.2.
+
+```sh
+# 0. Clean tree, everything passing
+npm run check
+npx void db status                     # local: applied, no pending
+npx void db generate                   # must say "No schema changes"
+
+# 1. First deploy to your own Cloudflare account
+npx void deploy --platform cloudflare
+#   - opens the browser to sign in (or uses CLOUDFLARE_API_TOKEN [+ CLOUDFLARE_ACCOUNT_ID])
+#   - builds, provisions D1 / R2 / the queue / both Durable Object classes
+#   - runs a read-only schema drift check (stops if a migration is missing)
+#   - prints a D1 restore bookmark, then applies db/migrations/*.sql (app + auth tables)
+#   - creates BETTER_AUTH_SECRET if missing
+#   - saves platform: cloudflare in .void/project.json; prints the workers.dev URL
+git add void.lock.json && git commit -m "Record deployed resources"
+
+# 2. Email (optional, needs a domain in the account + Workers Paid)
+npx void email setup --platform cloudflare
+npx void deploy --platform cloudflare --require-email
+
+# 3. Optional: real AI summaries
+npx void secret put AI_PROVIDER        # value: workers-ai
+
+# 4. Seed production? Don't: void db seed is local-only and resets the DB.
+#    Create the first account through /sign-up.
+
+# 5. Check it
+npx void project status
+npx void project logs
+curl -I https://<worker>.<subdomain>.workers.dev/
+
+# Later deploys
+npx void db generate && git commit -am "migration"   # whenever db/schema.ts changes
+npx void deploy --platform cloudflare
+```
+
+Rollback drill (also not executed):
+
+```sh
+npx void project rollback <deployId> --platform cloudflare   # code only
+npx void db restore --bookmark <bookmark printed before migrations> --platform cloudflare
+#   Rollback does NOT undo migrations. Restore discards writes after the bookmark.
+#   Time Travel keeps 7 days (Free) / 30 days (Paid).
+```
+
+CI: `npx void init --github` writes a GitHub Actions workflow. Add a `CLOUDFLARE_API_TOKEN` repository secret (Workers Admin to create / Workers Editor to update, plus D1/R2/Queues permissions). Commit `void.lock.json` first, and pass `--require-email` once email is set up.
+
+Durable Object caveat: adding, renaming or removing a DO class on an **existing** Worker may need `npx void deploy --platform cloudflare --atomic` (traffic switches before readiness checks, and you can't roll back across that migration). The first deploy creates both classes fresh.
+
+### Not verified locally (the honest list for the whole build)
+
+- Everything that needs a Cloudflare account: deploy, provisioning, remote migrations, secrets, `void project *`, rollback and restore, real D1/R2/Queues/Cron timing, real email delivery, Workers AI.
+- Long-lived SSE behaviour on Cloudflare's edge (buffering, maximum duration, behaviour during deploys) and Durable Object costs.
+- Whether Workers Free covers every binding this app uses (Queues and email in particular). Check current Cloudflare plan limits before deploying.

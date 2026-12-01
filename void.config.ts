@@ -1,13 +1,13 @@
 import { defineConfig } from 'void/config';
+import { EMAIL_FROM } from './src/email-sender';
 
 export default defineConfig({
   routing: {
     typedRoutes: true,
   },
-  // Default sender for sendEmail. Locally, mail goes to the dev inbox. Before a
-  // real deploy, change this to an address on a domain in your Cloudflare account.
+  // Selects the mail domain for `void email setup` on a direct Cloudflare deploy.
   email: {
-    from: 'Void Board <digest@example.com>',
+    from: EMAIL_FROM,
   },
   worker: {
     compatibility_date: '2026-02-24',

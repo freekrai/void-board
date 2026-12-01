@@ -11,5 +11,5 @@
     "jsx": "react-jsx",
     "jsxImportSource": "hono/jsx"
   },
-  "include": ["src", "routes", "middleware", "crons", "queues", "db", "durable-objects", "tests", "auth.ts", "env.ts"]
+  "include": ["void.config.ts", "src", "routes", "middleware", "crons", "queues", "db", "durable-objects", "tests", "auth.ts", "env.ts"]
 }

@@ -22,6 +22,8 @@ function parseLastEventId(request: Request): number | null {
 }
 
 export const BoardFeed = defineDurableState({
+  // Pinned so moving or renaming this file keeps the deployed object's storage.
+  name: 'board-feed',
   initialState: { seq: 0, log: [] as Entry[] },
   methods: {
     publish(context, notice: BoardNotice) {

@@ -2,6 +2,8 @@
 import { defineDurableState } from 'void/durable';
 
 export const SummaryQuota = defineDurableState({
+  // Pinned so moving or renaming this file keeps the deployed object's storage.
+  name: 'summary-quota',
   initialState: { windowStart: 0, used: 0 },
   methods: {
     take(context, limit: number, windowMs: number) {
