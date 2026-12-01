@@ -78,3 +78,74 @@ CI=1 npx void init --toolchain vite --framework react --starter sqlite --deploy 
 ### Not verified locally
 
 - Nothing deploy-related. `.void/project.json` isn't created until you pick a deploy target.
+
+---
+
+## ch14: Datastar on Void
+
+### What I built
+
+- `src/lib/datastar.ts`: `patchElements(html, opts)`, `removeElements(selector)`, `patchSignals(signals, opts)`, `formatEvents()`, `datastarResponse(...events)`, `readSignals(request)`, `isDatastarRequest(request)`.
+- `tests/datastar.test.ts`: 13 Vitest tests, including a small parser that mimics Datastar 1.0.5's client-side parsing.
+- Demo routes:
+  - `GET /demo`: a page with `data-signals`, `data-bind`, `data-text`, `data-on:click`.
+  - `POST /demo/greet`: reads signals from the JSON body and returns one SSE body with a multi-line `datastar-patch-elements` and a `datastar-patch-signals` (`datastarResponse`).
+  - `GET /demo/stream`: a long-lived `eventStream()` that appends five multi-line `<li>` items with `mode append` and bumps a signal each time.
+  - `GET /demo/naive` (`naive.dev.ts`, dev only): the broken version, for the guide.
+
+### Decision: own helper, not the Datastar TypeScript SDK
+
+I read `@starfederation/datastar-sdk@1.0.0` and chose a 60-line helper instead:
+
+- The helper returns plain `{ event, data, id, retry }` objects that drop into Void's `stream.send()`. That means you keep everything `void/sse` already does: 15-second keep-alive comments, `stream.closed`, abort on `c.req.raw.signal`, and `SseStreamClosedError` on writes after disconnect. The SDK's `ServerSentEventGenerator.stream()` builds its own `ReadableStream`, has no keep-alive pings, and only learns about a disconnect through `cancel()`.
+- The same message objects can be written into any stream. That matters in ch18, where the events come from `void/live` or a Durable Object rather than from the handler that opened the stream.
+- The SDK's package root (`.`) resolves to the **Node** build (`esm/node/serverSentEventGenerator.js`). On Workers you have to import `@starfederation/datastar-sdk/web`. Easy to get wrong.
+- The helper is small enough to unit test exhaustively and to quote in full in the chapter.
+
+The SDK is fine. If you'd rather not own the protocol code, use `@starfederation/datastar-sdk/web`. It also prefixes every line (its `eachNewlineIsADataLine`), so it doesn't have the bug described below.
+
+### Commands
+
+```sh
+npx vitest run                         # 13 passed
+curl -s -i -X POST http://localhost:5183/demo/greet \
+  -H 'content-type: application/json' -H 'datastar-request: true' \
+  -d '{"name":"<script>Ada</script>","greetings":2}'
+curl -s -N -i http://localhost:5183/demo/stream
+curl -s http://localhost:5183/demo/naive
+node scratchpad/pw/demo.mjs    # Playwright (playwright-core + cached Chromium) against the dev server
+```
+
+### What worked (with evidence)
+
+`POST /demo/greet` with a `<script>` name:
+
+```
+content-type: text/event-stream; charset=utf-8
+
+event: datastar-patch-elements
+data: elements <div id="greeting">
+data: elements   <p>Hello, <strong>&lt;script&gt;Ada&lt;/script&gt;</strong>!</p>
+data: elements   <p class="muted">Rendered on the server at 2026-12-01T16:33:32.276Z</p>
+data: elements </div>
+
+event: datastar-patch-signals
+data: signals {"greetings":3}
+```
+
+The `GET /demo/stream` response came back with `transfer-encoding: chunked`, `x-accel-buffering: no`, and five append patches about 300 ms apart.
+
+Headless Chromium, with Datastar 1.0.5 loaded from `/vendor/`: typing `Ada <b>` and clicking "Greet me" produced `<p>Hello, <strong>Ada &lt;b&gt;</strong>!</p>`, the `$greetings` signal went to 1, the stream produced 5 `<li>`s, and `$ticks` reached 5.
+
+### Gotchas
+
+1. **The multi-line `data:` bug (the reason this chapter exists).** `formatSseText()` in `void/sse` splits `data` on `\r\n|\r|\n` and writes `data: <line>` for each line. Datastar 1.0.5 joins the data lines with `\n`, then splits each line at its first space into `key value`. With `stream.send({ event: 'datastar-patch-elements', data: 'elements ' + html })`, only the first line has the `elements` key. Every later line becomes its own bogus key. In the browser, `GET /demo/naive` patched `#greeting` to an **empty** div (`innerHTML === ""`) **with no console error**. The other lines vanish silently. Hono's `html` template and any pretty-printed markup will hit this. JSX output from Hono is single-line, so it hides the bug until somebody uses a template literal. Void's SSE docs don't mention the splitting.
+2. **Hono JSX boolean attributes become `="true"`.** `<input data-bind:name />` renders as `data-bind:name="true"`, and Datastar throws `KeyAndValueProvided` (`expression: { rawKey: "bind:name", key: "name", value: "true" }`). Use the value form, `data-bind="name"`. The same applies to any Datastar attribute you'd write without a value in plain HTML.
+3. **`readSignals` sources.** Datastar 1.0.5 sends signals as `?datastar=<json>` for GET and DELETE, and as a JSON body (`Content-Type: application/json`) for POST, PUT and PATCH. With `{contentType: 'form'}` it sends the form's `FormData` instead, with no signals (used in ch16 and ch19). Every Datastar request has a `Datastar-Request: true` header.
+4. **Datastar 1.0.5 also accepts non-SSE responses**, as I saw in the bundle: `text/html` (patched as elements, with `datastar-selector` and `datastar-mode` headers) and `application/json` (patched as signals). A 204 does nothing. I stuck with SSE everywhere for consistency.
+5. **Datastar isn't on npm as 1.x.** The `@starfederation/datastar` npm package stops at `1.0.0-beta.11`. Stable releases (v1.0.0 to v1.0.5) are GitHub releases, served by jsDelivr's `gh/` path. I vendored the bundle so the app has no runtime CDN dependency.
+6. `hono/html`'s `html` tag returns a `Promise<HtmlEscapedString>` (or a string). `await` it, then `String()` it before passing it to `patchElements`.
+
+### Not verified
+
+- Behaviour behind a real Cloudflare edge (buffering, compression). Locally the stream flushes per event.
