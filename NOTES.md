@@ -480,3 +480,64 @@ npm run build
 
 - Real Cloudflare Queues delivery, batching and retry timing. Real R2. Cron firing on schedule (only the manual trigger was exercised). Real email delivery.
 - Workers request body size limits (100 MB on Free/Pro per Cloudflare). My 5 MB cap sits well under them.
+
+---
+
+## ch20: an AI touch
+
+### What I built
+
+- `src/lib/ai/summarizer.ts`: a `Summarizer` interface (`stream(input, signal): AsyncIterable<string>`) plus the prompt (`summaryMessages`).
+- `src/lib/ai/fake.ts`: a deterministic fake ("N comments from A and B." + the first sentence of each comment), streamed a word at a time (25 ms per word by default). **The default in dev and tests. Needs no Cloudflare account.**
+- `src/lib/ai/workers-ai.ts`: the real provider. `ai.run('@cf/meta/llama-3.1-8b-instruct-fast', { messages, max_tokens: 200, stream: true })`, with the returned SSE stream parsed by the ch18 `readSse`. `tokenFromFrame` handles both `{"response": "..."}` and OpenAI-style `{"choices":[{"delta":{"content":"..."}}]}` frames, and stops at `[DONE]`.
+- `src/lib/ai/index.ts`: `getSummarizer()` picks by `env.AI_PROVIDER`.
+- `env.ts`: `AI_PROVIDER: oneOf(['fake', 'workers-ai']).default('fake')`.
+- `durable-objects/summary-quota.ts`: Durable State fixed-window counter per user (10 summaries per hour). Over the limit, the route throws `new UsageLimit({ resource: 'ai', reason: 'rate_limit', message, retryAt })` from `void/limits`, the same error type `void/ai` itself rejects with when an account or platform is over quota, so one `catch` handles both.
+- `POST /boards/:boardId/cards/:cardId/summary`: an `eventStream` that patches `#summary` with the growing text after every token, then a final note (`Summarized by fake in 670 ms`). It catches `UsageLimit` and shows "You've used your 10 summaries for this hour. Try again after HH:MM UTC.", and catches other errors with a generic message plus a `summary.error` log line.
+- Card panel: a "Summarize comments" button with `data-on:click="@post('.../summary')"`, `data-indicator="summarizing"` and `data-attr:disabled="$summarizing"`.
+- `tests/ai.test.ts` (5 tests): the fake is deterministic and honours abort. The Workers AI provider is tested with `vi.mock('void/ai')` feeding a stream shaped like Workers AI's: tokens are joined, `ai.run` gets the expected model and inputs, and `UsageLimit` propagates.
+
+### Commands / evidence
+
+```sh
+npx void prepare && npx tsc --noEmit && npx vitest run     # 31 passed
+curl -s -N -b jar.txt -H "Origin: $B" -X POST "$B/boards/$BID/cards/$CID/summary"
+node scratchpad/pw/summary.mjs
+```
+
+- Stream (fake): `<p>…</p> Summarizing 3 comments` → `<p>3</p> Writing…` → … → `<p>3 comments from Grace and Ada. Lead with the live board demo, it sells itself. Agreed. Add a short FAQ about pricing at the end.</p> Summarized by fake in 670 ms`.
+- Quota: calls 1 to 10 succeeded and call 11 showed `You've used your 10 summaries for this hour. Try again after 18:01 UTC.` A different user (Grace) has her own quota.
+- Browser: the button was disabled while streaming (`data-indicator`), and I saw 19 distinct progressive renders of `#summary` before the final one.
+- `void prepare` added `SUMMARY_QUOTA` / `SummaryQuotaDurableObject` (migration `void-durable-summary-quota-v1`) to `void.lock.json`.
+
+### Importing `void/ai` without a Cloudflare login: what actually happens
+
+I read the plugin source (`node_modules/void/dist/index.mjs`, `shouldBindWorkersAi` and `readVoidDevCredentials`) before running anything:
+
+- `vite build` always injects a Workers AI binding (`AI`) when a scanned file imports `void/ai`.
+- `vite dev` injects Cloudflare's **remote** AI binding only when the project is **saved with the direct Cloudflare destination** (`.void/project.json` → `platform: cloudflare`, which `void init --deploy cloudflare` or a first `void deploy --platform cloudflare` writes). Otherwise dev uses the Void platform proxy, which needs a Void login token.
+- This project has neither, so dev starts normally and prints: `[void] AI requires authentication. Run \`void account login\`, then restart the dev server.` Nothing is called and nothing opens a browser.
+- With `AI_PROVIDER=workers-ai` in `.env`, a summary request fails *before any network call* (`resolveBackend()` in `dist/runtime/ai/index.mjs`) with `Error: ai: Not available. Configure a Workers AI binding (env.AI) for direct Cloudflare development or deployment, or connect and link a Void platform.` The route caught it and showed "Summarizing failed. Try again in a moment."
+- A bad value (`AI_PROVIDER=nope`) fails at worker boot: `Invalid env "__init__": Env validation failed at worker boot: • AI_PROVIDER: Expected one of fake, workers-ai, got "<redacted>"` (Void redacts the value in the message).
+
+### What you need to run Workers AI for real (not done here)
+
+1. A Cloudflare account with Workers AI (it's on Workers Free, metered in neurons, with a daily free allowance. Check current pricing).
+2. Point the project at your account: `npx void deploy --platform cloudflare` once (it signs you in through the browser and saves `platform: cloudflare` in `.void/project.json`), or `npx void connect --platform cloudflare`, or set `CLOUDFLARE_API_TOKEN` (+ `CLOUDFLARE_ACCOUNT_ID`) with Workers AI permissions in CI.
+3. For **dev against real Workers AI**: after step 2, `npm run dev` binds `AI` remotely (calls are billed to your account). Put `AI_PROVIDER=workers-ai` in `.env`.
+4. For **production**: `npx void secret put AI_PROVIDER` with value `workers-ai` (env.ts keys that aren't `VITE_*` are server values set via `void secret`). Keeping the default `fake` in production is a valid choice for a demo.
+5. Optional: an AI Gateway (`ai: { gateway: 'name' }` in `void.config.ts`) for caching and logs. Only needed for `ai.provider()` requests.
+6. Verify the model ID: `@cf/meta/llama-3.1-8b-instruct-fast` came from my knowledge of the Workers AI catalog. I couldn't list models without an account (`ai.models()` needs the binding).
+
+### Gotchas
+
+1. **Workers AI has no local simulator**, and the remote binding is gated on the saved deploy target, not on a flag. You can't "just try" `void/ai` locally without connecting an account. Hence the interface-plus-fake design.
+2. **`new UsageLimit()` requires `message`.** TypeScript: `Property 'message' is missing in type '{ resource: "ai"; reason: "rate_limit"; retryAt: string; }'`. The ai guide only shows catching it. `resource` is one of `"ai" | "sandbox" | "requests" | "execution"` and `reason` one of `"monthly_quota" | "rate_limit" | "concurrency" | "runtime_budget" | "cpu"` (from `@void/edge` types).
+3. **An uncaught `UsageLimit` becomes a structured HTTP 429** in a Void route (per the docs). That's useless to Datastar, which ignores non-200 responses (ch16). Catch it inside the stream and patch a message instead.
+4. `ai.run(..., { stream: true })` resolves to a `ReadableStream` of SSE bytes. TypeScript types it as the model's output union, so I cast it to `ReadableStream<Uint8Array>`. The frame shape is from Cloudflare's docs and the tests use a fixture. **Unverified against the live service.**
+5. Re-rendering the whole `#summary` per token is simple and morphs cleanly. For long outputs, appending tokens (`mode: 'append'` into a `<span>`) would send less.
+
+### Not verified
+
+- Any real Workers AI call, model availability, streaming frame format, latency, or neuron cost.
+- A platform-originated `UsageLimit` (only my own quota threw one).

@@ -151,6 +151,11 @@ export function CardPanel({
         <button type="submit">Comment</button>
       </form>
       <AttachmentList boardId={card.boardId} cardId={card.id} items={attachments} />
+      <p>
+        <button data-on:click={`@post('${url}/summary')`} data-indicator="summarizing" data-attr:disabled="$summarizing">
+          Summarize comments
+        </button>
+      </p>
       <div id="summary"></div>
     </section>
   );

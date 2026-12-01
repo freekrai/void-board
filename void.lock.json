@@ -7,6 +7,10 @@
         {
           "name": "BOARD_FEED",
           "class_name": "BoardFeedDurableObject"
+        },
+        {
+          "name": "SUMMARY_QUOTA",
+          "class_name": "SummaryQuotaDurableObject"
         }
       ]
     },
@@ -16,8 +20,14 @@
         "new_sqlite_classes": [
           "BoardFeedDurableObject"
         ]
+      },
+      {
+        "tag": "void-durable-summary-quota-v1",
+        "new_sqlite_classes": [
+          "SummaryQuotaDurableObject"
+        ]
       }
     ]
   },
-  "text": "{\n  \"durable_objects\": {\n    \"bindings\": [\n      {\n        \"name\": \"BOARD_FEED\",\n        \"class_name\": \"BoardFeedDurableObject\"\n      }\n    ]\n  },\n  \"migrations\": [\n    {\n      \"tag\": \"void-durable-board-feed-v1\",\n      \"new_sqlite_classes\": [\n        \"BoardFeedDurableObject\"\n      ]\n    }\n  ]\n}\n"
+  "text": "{\n  \"durable_objects\": {\n    \"bindings\": [\n      {\n        \"name\": \"BOARD_FEED\",\n        \"class_name\": \"BoardFeedDurableObject\"\n      },\n      {\n        \"name\": \"SUMMARY_QUOTA\",\n        \"class_name\": \"SummaryQuotaDurableObject\"\n      }\n    ]\n  },\n  \"migrations\": [\n    {\n      \"tag\": \"void-durable-board-feed-v1\",\n      \"new_sqlite_classes\": [\n        \"BoardFeedDurableObject\"\n      ]\n    },\n    {\n      \"tag\": \"void-durable-summary-quota-v1\",\n      \"new_sqlite_classes\": [\n        \"SummaryQuotaDurableObject\"\n      ]\n    }\n  ]\n}\n"
 }
