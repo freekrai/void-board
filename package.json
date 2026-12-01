@@ -15,7 +15,7 @@
     "preview": "vite preview",
     "test": "vitest run",
     "typecheck": "void prepare && tsc --noEmit",
-    "postinstall": "void prepare",
+    "postinstall": "void prepare && void prepare",
     "db:generate": "void db generate",
     "db:migrate": "void db migrate",
     "db:seed": "void db seed --yes",

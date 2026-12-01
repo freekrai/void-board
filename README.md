@@ -29,7 +29,7 @@ No Cloudflare account is needed to run, test or build the app locally.
 ## Run it
 
 ```sh
-npm install          # also runs `void prepare`
+npm install          # also runs `void prepare` (twice: see NOTES.md, ch21)
 npm run db:seed      # local D1: two users, one board
 npm run dev          # http://localhost:5173
 ```
@@ -54,6 +54,8 @@ The digest email lands in the local inbox at `/__void/inbox` (open the printed U
 ### AI summaries
 
 `AI_PROVIDER` (in `env.ts`) defaults to `fake`, a deterministic local summarizer. `workers-ai` calls Cloudflare Workers AI, which has no local simulator and needs a Cloudflare account. See ch20 in `NOTES.md`.
+
+On a fresh clone of an older tag (`ch15` to `ch20`), run `npx void prepare` once more before `tsc` (or use `npm run typecheck`, which does). Those tags' `postinstall` runs it only once.
 
 ## Other commands
 

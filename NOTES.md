@@ -588,6 +588,28 @@ How the handler tests work (all quotable, in `tests/helpers/`):
 5. Pinned Durable State names (`name: 'board-feed'`, `name: 'summary-quota'`, the values `void info` suggested). Because they equal the inferred names, the class names, bindings and `void.lock.json` didn't change, and the local feed kept its state (seq continued and replay still worked).
 6. Shell env vs `.env`: the docs say "shell values override" `.env` for local tooling, but for the preview Worker's runtime env only `.env` worked.
 
+7. **Fresh checkout: `void prepare` needs two runs before `tsc` passes** (found by checking out every tag in a fresh clone). After `rm -rf .void && npx void prepare`, `.void/better-auth-schema.ts` exists but `.void/tsconfig.json`'s `paths` are `['@schema', '@schema/*', 'void/db', 'void/queues', 'void/routes']`, with **no `@auth-schema`**. `tsc` then fails with `TS2307: Cannot find module '@auth-schema'` in `db/schema.ts`, `src/lib/boards.ts` and so on. A second `npx void prepare` adds the mapping and `tsc` passes. It looks like the auth schema is generated after the tsconfig paths are computed. Workaround: `"postinstall": "void prepare && void prepare"` (from ch21 on). `vite dev` / `vite build` are unaffected (both passed on every tag from a fresh clone). Older tags: `npm run typecheck` runs a second prepare after the postinstall one, so it passes.
+
+### Tag verification (fresh clone, every tag)
+
+`scratchpad/verify-tags.sh`: `git clone`, then for each tag `git clean -fdx -e node_modules`, `npm ci`, `tsc`, `vitest run`, `vite build`, `void db migrate`, boot `vite` and `GET /`:
+
+```
+ch13: npm ci ok | tsc ok | tests (no tests)       | build ok | dev GET / 200
+ch14: npm ci ok | tsc ok | tests 13 passed (13)   | build ok | dev GET / 200
+ch15: npm ci ok | tsc FAIL* | tests 13 passed (13) | build ok | dev GET / 200
+ch16: npm ci ok | tsc FAIL* | tests 15 passed (15) | build ok | dev GET / 200
+ch17: npm ci ok | tsc FAIL* | tests 15 passed (15) | build ok | dev GET / 200
+ch18-spikes: npm ci ok | tsc FAIL* | tests 18 passed (18) | build ok | dev GET / 200
+ch18: npm ci ok | tsc FAIL* | tests 18 passed (18) | build ok | dev GET / 200
+ch19: npm ci ok | tsc FAIL* | tests 26 passed (26) | build ok | dev GET / 200
+ch20: npm ci ok | tsc FAIL* | tests 31 passed (31) | build ok | dev GET / 200
+ch21: npm ci ok | tsc FAIL* | tests 44 passed (44) | build ok | dev GET / 200
+* plain `tsc` straight after `npm ci`: gotcha 7. Passes after a second `void prepare`.
+```
+
+After the postinstall fix, a fresh clone of the final `ch21` gives `npm ci ok`, `tsc` exit 0 and `44 passed`. I left the older tags as they were. The README tells readers to run `npx void prepare` once more on those.
+
 ### Production checklist
 
 - [ ] **Sender address:** change `EMAIL_FROM` in `src/email-sender.ts` to an address on a domain in your Cloudflare account. Run `npx void email setup --platform cloudflare`. Email sending to arbitrary users needs Workers Paid (per Void's docs). Without setup, `sendEmail` returns `BINDING_MISSING` and the cron logs `digest.failed` without crashing.
