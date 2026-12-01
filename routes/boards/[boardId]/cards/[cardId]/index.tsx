@@ -4,6 +4,8 @@ import { columnPatches } from '../../../../../src/lib/board-patches';
 import { deleteCard, getCard, listComments, updateCard } from '../../../../../src/lib/boards';
 import { datastarResponse, patchElements, removeElements } from '../../../../../src/lib/datastar';
 import { notifyBoard } from '../../../../../src/lib/live/notify';
+import { listAttachments } from '../../../../../src/lib/attachments';
+import { storage } from 'void/storage';
 import { requireBoard } from '../../../../../src/lib/guard';
 import { render } from '../../../../../src/lib/render';
 import { EditCardSchema } from '../../../../../src/lib/schemas';
@@ -23,8 +25,10 @@ export const GET = defineHandler(async (c) => {
   if (c.req.query('view') === 'card') {
     return datastarResponse(patchElements(await render(<CardView card={card} />)));
   }
-  const comments = await listComments(card.id);
-  return datastarResponse(patchElements(await render(<CardPanel card={card} comments={comments} />)));
+  const [comments, attachments] = await Promise.all([listComments(card.id), listAttachments(card.id)]);
+  return datastarResponse(
+    patchElements(await render(<CardPanel card={card} comments={comments} attachments={attachments} />)),
+  );
 });
 
 // POST: save an edit.
@@ -42,6 +46,9 @@ export const POST = defineHandler(async (c) => {
 
 export const DELETE = defineHandler(async (c) => {
   const { board, card } = await loadCard(c);
+  // Rows cascade with the card; the files in R2 don't, so remove them first.
+  const files = await listAttachments(card.id);
+  if (files.length) await storage.delete(files.map((f) => f.storageKey));
   await deleteCard(board.id, card.id);
   await notifyBoard(board.id, [card.column]);
   return datastarResponse(

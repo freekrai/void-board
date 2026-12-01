@@ -412,3 +412,71 @@ What B costs, and what A does better:
 - How long Cloudflare keeps a streaming response open, and what happens to open streams on a real deploy or rollback. The docs say live state is dropped. Here, restarting the dev server stood in for a deploy.
 - Cost of a DO held awake by open streams.
 - Real D1 latency in `columnPatches` under fan-out.
+
+---
+
+## ch19: attachments and background jobs
+
+### What I built
+
+- **Upload** `POST /boards/:boardId/cards/:cardId/attachments` (Datastar `@post(..., {contentType: 'form'})` on a `<form enctype="multipart/form-data">` with `<input type="file" name="file">`):
+  - rejects bodies whose `Content-Length` is over 5 MB + 64 KB before parsing
+  - `checkUpload()`: must be a non-empty `File`, ≤ 5 MB, MIME type in an allow-list (PNG, JPEG, GIF, WebP, PDF, text/plain, text/markdown, text/csv)
+  - `storage.put(key, bytes, { httpMetadata: { contentType }, customMetadata: { filename } })`. The key is **ours** (`attachments/<board>/<card>/<uuid>`), never the filename.
+  - inserts an `attachments` row (`status: 'pending'`), then `queues.attachments.send({ attachmentId })`
+  - answers with a patch of the attachment list
+- **List** `GET .../attachments`: re-renders the list. While any item is pending, the list carries `data-on-interval__duration.1s="@get('.../attachments')"`, so it polls until the queue finishes, and the attribute disappears once nothing is pending.
+- **Queue** `queues/attachments.ts` (`defineQueue<{ attachmentId }>`, `maxRetries = 3`, `retryDelay = 10`): reads the object from R2, checks magic bytes against the declared type (`sniffMatches`), writes a one-line `preview` (text excerpt, PNG dimensions from IHDR, PDF page count), and sets `ready` or `failed`. On the final attempt it marks the row `failed` itself, because Void configures **no dead-letter queue** and Cloudflare drops exhausted messages.
+- **Download** `GET /attachments/:attachmentId`: `requireAuth` + membership via a join (attachment → card → board_members), `object.writeHttpMetadata`, `etag`, `X-Content-Type-Options: nosniff`, `Content-Security-Policy: default-src 'none'; sandbox`, `Content-Disposition: attachment; filename*=UTF-8''…`, `Cache-Control: private, no-store`.
+- **Card delete** now removes the card's R2 objects first (`storage.delete(keys)`). Rows cascade in D1, files in R2 don't.
+- **Cron** `crons/nightly-digest.ts` (`export const cron = '0 7 * * *'`): loads 24 h of activity per board (`src/lib/digest.ts`), builds one plain-text digest per member (`buildDigest`, pure and tested) and sends it with `sendEmail`. **In dev that goes to Void's local inbox, never a real mailbox.** `void.config.ts` sets `email: { from: 'Void Board <digest@example.com>' }` (change it before a real deploy).
+- Tests: `tests/attachments.test.ts`, `tests/digest.test.ts` (26 tests total now).
+
+### Commands
+
+```sh
+npx void prepare && npx tsc --noEmit
+scratchpad/dev-restart.sh
+# dev server prints (once crons/queues exist):
+#   [void] Email inbox: http://localhost:5183/__void/inbox?token=<token>
+#   [void] Detected 1 cron and 1 queue. Trigger locally:
+#     curl -X POST http://localhost:5183/__void/scheduled -H "x-void-dev-trigger: <token>" -d '{"cron":"0 7 * * *","scheduledTime":...}'
+#     curl -X POST http://localhost:5183/__void/queue -H "x-void-dev-trigger: <token>" -d '{"queue":"attachments","messages":[...]}'
+TOKEN=$(cat .void/dev-trigger-token)
+curl -X POST http://localhost:5183/__void/scheduled -H 'Content-Type: application/json' \
+  -H "x-void-dev-trigger: $TOKEN" -d '{"cron":"0 7 * * *","scheduledTime":'"$(date +%s000)"'}'
+curl -X POST http://localhost:5183/__void/queue -H 'Content-Type: application/json' \
+  -H "x-void-dev-trigger: $TOKEN" \
+  -d '{"queue":"attachments","messages":[{"id":"1","timestamp":'"$(date +%s000)"',"body":{"attachmentId":"nope"},"attempts":1}]}'
+curl -H "x-void-dev-trigger: $TOKEN" http://localhost:5183/__void/inbox
+node scratchpad/pw/upload.mjs
+npm run build
+```
+
+### Evidence
+
+- curl uploads: `notes.txt` (text/plain) went `pending`, then `ready` with preview "Launch checklist - write post - record demo". `red.png` (640×480, generated) became `ready`, "PNG image, 640×480". `fake.png` (a `<script>` declared as `image/png`) became `failed`, "Contents don't match the file type." `big.txt` (6 MB) was rejected with "Files can be at most 5 MB." `page.html` (text/html) was rejected with `Files of type "text/html" aren't allowed.`
+- Locally, `queues.attachments.send()` invoked the consumer straight away. All three were processed within ~1 s (`attachment.ready` / `attachment.rejected` in the log).
+- Download: `200`, `content-type: text/plain`, `content-disposition: attachment; filename*=UTF-8''notes.txt`, `x-content-type-options: nosniff`, `content-security-policy: default-src 'none'; sandbox`, `cache-control: private, no-store`. The bytes matched the upload. Non-member: `404`. Signed out: `302`.
+- Browser (Chromium, Datastar 1.0.5): uploading `red.png` through the form showed `pending`, then the 1 s poll flipped it to `ready · PNG image, 640×480`, and the `data-on-interval` attribute was gone afterwards. Uploading `page.html` showed the type error inline. Datastar's `contentType: 'form'` sends `FormData`, so files go as multipart with no extra code.
+- Manual queue dispatch returns the consumer's decision per message: missing row → `{"ok":true,"decisions":{"1":{"action":"ack"}}}`. Row whose R2 object is gone, `attempts: 1` → `{"action":"retry","delaySeconds":10}`. Same with `attempts: 4` → `{"action":"ack"}`, and the row became `failed / Processing failed.`
+- Card delete with 4 attachments: R2 object count went from 6 to 2 (local explorer `GET /cdn-cgi/local/explorer/api/r2/buckets/default/objects`).
+- Cron: without the token `401 {"error":"unauthorized"}`. With the token `200 {"ok":true}`, log `{"msg":"digest.done","members":2,"sent":2,...}`, and two messages in `/__void/inbox` ("Void Board digest for 2026-12-01", From `Void Board <digest@example.com>`, To ada@/grace@). Raw `.eml` at `/__void/inbox/<id>/raw`.
+- Build output (`.cloudflare/output/v1/workers/default/worker.config.json`): bindings `DB` (d1), `STORAGE` (r2), `QUEUE_ATTACHMENTS` (queue), `BOARD_FEED` (durable-object, sqlite), `ASSETS`. Triggers: `scheduled 0 7 * * *` and `queue attachments {maxRetries: 3, retryDelay: 10}`. Compatibility flags `["nodejs_compat"]`. Worker `index.js` is 1,003 KB (246 KB gzip).
+
+### Gotchas
+
+1. **D1 caps bound parameters at 100 per statement.** My first digest used `inArray(comments.cardId, cardIds)`. After the ch18 load tests the board had 100+ cards and the cron failed with `D1_ERROR: too many SQL variables at offset 360: SQLITE_ERROR`, wrapped in `AggregateError: Scheduled jobs failed: crons/nightly-digest.ts` and a 500 from `/__void/scheduled`. Rewritten as join + `groupBy` queries with a fixed parameter count. Watch any `inArray` over user-controlled lists.
+2. **Unknown cron expressions succeed silently.** `POST /__void/scheduled` with `"cron":"5 5 * * *"` (no such job) returned `200 {"ok":true}` and ran nothing. A typo in your curl looks like success.
+3. **The "paste-ready curl" printed by the dev server has no `Content-Type` header.** It worked anyway, but the docs' version includes `Content-Type: application/json`. The trigger token is in `.void/dev-trigger-token` and is stable across restarts (same file since 09:31).
+4. **No email binding in the build.** Even with `email.from` set and `sendEmail` imported, `worker.config.json` had no `SEND_EMAIL` binding. Per the docs, direct Cloudflare deploys need `void email setup --platform cloudflare` (and Workers Paid) first. Until then `sendEmail` returns `BINDING_MISSING` (it returns a result, it doesn't throw), so the cron logs `digest.failed` instead of crashing. Not verified remotely.
+5. **Queues have no dead-letter queue in Void.** Handle the last attempt yourself (`message.attempts > maxRetries`), or a row stays `pending` forever. `message.attempts` starts at 1.
+6. **`retry({ delaySeconds })` locally:** the manual endpoint reports the decision. I didn't verify that Miniflare re-delivers after the delay when the message came from `queues.attachments.send()`.
+7. **R2 objects don't cascade.** `onDelete: 'cascade'` cleans up rows only. Delete the objects in the handler (done) or sweep orphans in a cron (not done; deleting a whole board still orphans its files).
+8. Queue consumer options must be literal `export const` numbers in the queue file (`maxRetries`, `retryDelay`). They showed up in the build's trigger config.
+9. Test-script gotchas (not Void's): zsh doesn't word-split `$VAR` (`set -- $ROW` gave nothing), and the shell's `grep` here is ugrep, which missed a match on a very long SSE line.
+
+### Not verified
+
+- Real Cloudflare Queues delivery, batching and retry timing. Real R2. Cron firing on schedule (only the manual trigger was exercised). Real email delivery.
+- Workers request body size limits (100 MB on Free/Pro per Cloudflare). My 5 MB cap sits well under them.

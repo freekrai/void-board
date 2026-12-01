@@ -1,4 +1,5 @@
-import { COLUMNS, type Card as CardRow, type Column } from '@schema';
+import { COLUMNS, type Attachment, type Card as CardRow, type Column } from '@schema';
+import { AttachmentList } from './attachments';
 
 export const COLUMN_LABELS: Record<Column, string> = { todo: 'To do', doing: 'Doing', done: 'Done' };
 
@@ -124,7 +125,15 @@ export function CommentItem({ comment }: { comment: CommentRow }) {
   );
 }
 
-export function CardPanel({ card, comments }: { card: CardRow; comments: CommentRow[] }) {
+export function CardPanel({
+  card,
+  comments,
+  attachments = [],
+}: {
+  card: CardRow;
+  comments: CommentRow[];
+  attachments?: Attachment[];
+}) {
   const url = cardUrl(card);
   return (
     <section id="card-panel" class="panel">
@@ -141,6 +150,7 @@ export function CardPanel({ card, comments }: { card: CardRow; comments: Comment
         <p class="error"></p>
         <button type="submit">Comment</button>
       </form>
+      <AttachmentList boardId={card.boardId} cardId={card.id} items={attachments} />
       <div id="summary"></div>
     </section>
   );

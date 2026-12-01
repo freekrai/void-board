@@ -2,6 +2,7 @@ import { HTTPException } from 'hono/http-exception';
 import { defineHandler } from 'void';
 import { addComment, getCard, listComments } from '../../../../../src/lib/boards';
 import { datastarResponse, patchElements } from '../../../../../src/lib/datastar';
+import { listAttachments } from '../../../../../src/lib/attachments';
 import { requireBoard } from '../../../../../src/lib/guard';
 import { render } from '../../../../../src/lib/render';
 import { CommentSchema } from '../../../../../src/lib/schemas';
@@ -22,6 +23,8 @@ export const POST = defineHandler(async (c) => {
     );
   }
   await addComment(card.id, user.id, input.value.body);
-  const comments = await listComments(card.id);
-  return datastarResponse(patchElements(await render(<CardPanel card={card} comments={comments} />)));
+  const [comments, attachments] = await Promise.all([listComments(card.id), listAttachments(card.id)]);
+  return datastarResponse(
+    patchElements(await render(<CardPanel card={card} comments={comments} attachments={attachments} />)),
+  );
 });
