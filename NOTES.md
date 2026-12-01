@@ -259,3 +259,72 @@ Void's auth middleware runs `auth.api.getSession()` **before** your handler, on 
 
 - Production rate limits on auth endpoints (3 sign-ins per 10 s per IP on Cloudflare per the docs). Dev disables them (`runtime.dev !== true && cloudflareClientIp(request)` in the source).
 - `BETTER_AUTH_SECRET` handling in production. Dev uses the fixed `void-dev-better-auth-secret-1234567890` (from source). `vite preview` needs `BETTER_AUTH_SECRET` set in `.env`. See ch21.
+
+---
+
+## ch17: cards CRUD with Datastar
+
+### What I built
+
+- `src/lib/boards.ts`: all queries (boards for a user, membership check, cards by column, create/update/delete, move, comments, add member by email). Card order is a `REAL position`. New cards go to `max(position) + 1000`. Up/down swaps positions with the neighbour in one `db.batch([...])`. Moving to another column appends at the bottom.
+- `src/views/board.tsx`: `CardView`, `CardEditForm`, `CardList` (`#cards-<column>`), `ColumnCount` (`#count-<column>`), `NewCardForm` (`#new-card-<column>`), `BoardColumns`, `CardPanel` (comments).
+- `src/lib/board-patches.tsx`: `columnPatches(boardId, columns)` re-renders the card list and count of each touched column. Every mutation answers with these patches, and ch18 broadcasts the same ones.
+- `src/lib/guard.ts`: `requireBoard(c)` = `requireAuth` + membership, otherwise `HTTPException(404)`.
+- `src/lib/render.ts`: `render(jsx) => String(await jsx)`.
+- Routes:
+
+| Method | Path | Does |
+| --- | --- | --- |
+| GET/POST | `/boards` | list, create (redirects to the new board) |
+| GET | `/boards/:boardId` | board page: 3 columns, card panel, add-member form |
+| POST | `/boards/:boardId/members` | add an existing user by email |
+| POST | `/boards/:boardId/cards` | create card (form) → column patches + fresh form (`mode replace`) |
+| GET | `/boards/:boardId/cards/:cardId` | open panel with comments; `?view=card` re-renders the card |
+| POST | `/boards/:boardId/cards/:cardId` | save edit |
+| DELETE | `/boards/:boardId/cards/:cardId` | delete → `removeElements` + column patches |
+| GET | `/boards/:boardId/cards/:cardId/edit` | swap the card for its edit form |
+| POST | `/boards/:boardId/cards/:cardId/move?to=…` / `?dir=up\|down` | move (uses `defineHandler.withValidator({ query })`) |
+| POST | `/boards/:boardId/cards/:cardId/comments` | add comment → re-render panel |
+
+- Valibot schemas in `src/lib/schemas.ts` (board, new card, edit card, move query, comment, member).
+
+### Commands / evidence
+
+```sh
+npx tsc --noEmit
+npx void db seed --yes && scratchpad/dev-restart.sh
+node scratchpad/pw/crud.mjs
+```
+
+Browser run (signed in as Ada):
+
+```
+after create [..., '<img src=x onerror="window.pwned=1">'] | count 3 | input cleared: "" | pwned: null | img tags in cards: 0
+empty title error: A card needs a title.
+moved -> todo [...] doing [ 'Fix the sign-up email', 'Write the launch post' ]
+reordered todo [ '<img src=x ...>', 'Record a demo video' ]
+edited: Line one &amp; &lt;b&gt;two&lt;/b&gt;
+comment: First comment from Playwright
+deleted; doing [ 'Write the launch post' ] count 1
+after reload ... (same state, persisted in D1)
+```
+
+curl with a second account (Mallory, not a member): `GET board` 404, `POST card edit` 404, `DELETE card` 404. Ada using a card ID under the wrong board ID: 404.
+
+### Escaping
+
+All user text goes through Hono JSX, which escapes text and attribute values. The XSS title above came back as text and no `<img>` reached the DOM. The few places that build HTML strings by hand (`errorPatches`, the member message) use `escapeHtml()`, or only interpolate my own validation messages. Interpolating IDs into `data-on:click` expressions is safe only because they are server-generated UUIDs. Never put user text into a Datastar expression attribute: escaping protects the HTML, but the expression is still evaluated as JavaScript.
+
+### Gotchas
+
+1. **Vite's first-hit dependency optimisation reloads the page.** The first request that imported `hono/http-exception` logged `[vite] (void_worker) dependency optimized: hono/http-exception` / `optimized dependencies changed. reloading` / `[vite] program reload`, which reloaded my Playwright page mid-test and made the first CRUD run time out. It happens once per new dependency. Rerunning passed. You can pre-list such deps in `optimizeDeps.include`, but I didn't.
+2. **Resetting a form after a successful Datastar submit.** Datastar morphs patched elements and keeps live input state, so re-sending the same `<form>` with mode `outer` can leave the typed text in place. Patching the form with `mode: 'replace'` ("replace entire element, reset state") cleared the input. Confirmed in the browser (`input cleared: ""`).
+3. **Patch the list, not the column.** In ch18 other viewers receive these patches. If a patch replaced the whole column including its form, it would wipe whatever someone else was typing. So the patches target `#cards-<column>` and `#count-<column>` only. The new-card form is sent back only to the person who submitted it.
+4. **`withValidator` + a valibot `union` gives a useless message:** `{"error":"Validation failed","issues":[{"slot":"query","issues":[{"message":"Invalid type: Expected Object but received Object"}]}]}`. Fine for a tampered URL, bad for anything user-facing.
+5. `confirm('Delete this card?') && @delete(...)` works as a Datastar expression. `@delete` sends signals as a `?datastar=` query param, like GET.
+6. `HTTPException(404)` from a helper turns into a plain-text 404 response. Datastar ignores non-200s (see ch16), so a stale link fails silently in the UI. Acceptable here.
+7. `c.req.param('boardId')` is typed `string | undefined` in a helper that takes the generic `CloudContext`. Hence the `?? ''`.
+
+### Optimistic updates: not done
+
+The plan mentioned optimistic signals. I didn't do them. Every action is a round trip that returns patches. Locally the patch arrives in a few ms. On Workers it'll be one round trip plus D1 latency (unmeasured). Datastar's `data-indicator` would be the place to show a pending state.
