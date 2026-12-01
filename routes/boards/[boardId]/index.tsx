@@ -11,6 +11,8 @@ export const GET = defineHandler(async (c) => {
     <Layout title={board.name} user={user}>
       <h1>{board.name}</h1>
       <p class="muted">Members: {members.map((m) => m.name).join(', ')}</p>
+      {/* Live updates: one long-lived @get; Datastar reconnects with Last-Event-ID. */}
+      <div data-init={`@get('/boards/${board.id}/live?via=${c.req.query('live') === 'a' ? 'a' : 'b'}', {retry: 'always', retryMaxCount: 1000})`}></div>
       <BoardColumns boardId={board.id} cards={cards} />
       <div id="card-panel"></div>
       <form id="add-member" class="stack" data-on:submit={`@post('/boards/${board.id}/members', {contentType: 'form'})`}>

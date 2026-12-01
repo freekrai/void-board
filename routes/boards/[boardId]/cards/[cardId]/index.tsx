@@ -3,6 +3,7 @@ import { defineHandler } from 'void';
 import { columnPatches } from '../../../../../src/lib/board-patches';
 import { deleteCard, getCard, listComments, updateCard } from '../../../../../src/lib/boards';
 import { datastarResponse, patchElements, removeElements } from '../../../../../src/lib/datastar';
+import { notifyBoard } from '../../../../../src/lib/live/notify';
 import { requireBoard } from '../../../../../src/lib/guard';
 import { render } from '../../../../../src/lib/render';
 import { EditCardSchema } from '../../../../../src/lib/schemas';
@@ -35,12 +36,14 @@ export const POST = defineHandler(async (c) => {
     return datastarResponse(patchElements(await render(<CardEditForm card={card} error={error} />)));
   }
   await updateCard(board.id, card.id, input.value);
+  await notifyBoard(board.id, [card.column]);
   return datastarResponse(...(await columnPatches(board.id, [card.column])));
 });
 
 export const DELETE = defineHandler(async (c) => {
   const { board, card } = await loadCard(c);
   await deleteCard(board.id, card.id);
+  await notifyBoard(board.id, [card.column]);
   return datastarResponse(
     removeElements(`#card-${card.id}`),
     ...(await columnPatches(board.id, [card.column])),

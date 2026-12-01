@@ -1,0 +1,23 @@
+{
+  "version": 1,
+  "source": {},
+  "resolved": {
+    "durable_objects": {
+      "bindings": [
+        {
+          "name": "BOARD_FEED",
+          "class_name": "BoardFeedDurableObject"
+        }
+      ]
+    },
+    "migrations": [
+      {
+        "tag": "void-durable-board-feed-v1",
+        "new_sqlite_classes": [
+          "BoardFeedDurableObject"
+        ]
+      }
+    ]
+  },
+  "text": "{\n  \"durable_objects\": {\n    \"bindings\": [\n      {\n        \"name\": \"BOARD_FEED\",\n        \"class_name\": \"BoardFeedDurableObject\"\n      }\n    ]\n  },\n  \"migrations\": [\n    {\n      \"tag\": \"void-durable-board-feed-v1\",\n      \"new_sqlite_classes\": [\n        \"BoardFeedDurableObject\"\n      ]\n    }\n  ]\n}\n"
+}
