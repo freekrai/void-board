@@ -149,3 +149,45 @@ Headless Chromium, with Datastar 1.0.5 loaded from `/vendor/`: typing `Ada <b>` 
 ### Not verified
 
 - Behaviour behind a real Cloudflare edge (buffering, compression). Locally the stream flushes per event.
+
+---
+
+## ch15: schema and seed data
+
+### What I built
+
+- `auth.ts` at the root with `defineAuth(({ defaults }) => ({ ...defaults }))`. That turns auth on now, so the Better Auth tables exist and `@auth-schema` is generated before ch16 needs them.
+- `db/schema.ts`: `boards`, `board_members` (composite PK), `cards` (`column` enum `todo|doing|done`, `position REAL` for fractional ordering), `comments`, `attachments` (`status pending|ready|failed`, `preview`). Foreign keys point at `userTable.id` from `@auth-schema`. IDs are `crypto.randomUUID()` text. Timestamps are `integer({ mode: 'timestamp_ms' })` with the SQL default `(unixepoch('subsec') * 1000)`.
+- `db/migrations/20261201163507_magenta_catseye.sql` (+ `meta/`), generated.
+- `db/seed.ts` (`defineSeed`): two users who can sign in (`ada@example.com`, `grace@example.com`, password `correct-horse-battery`), one board with both as members, four cards across the three columns, three comments on the first card.
+- npm scripts: `db:generate`, `db:migrate`, `db:seed` (`void db seed --yes`), `db:status`.
+
+### Commands
+
+```sh
+npx void prepare            # after adding auth.ts: generates .void/better-auth-schema.ts
+npx void db generate        # 9 tables: 5 app + user/session/account/verification
+npx void db seed --yes      # "Reset database. Applied 1 migration." / "Seeded from db/seed.ts."
+npx void db execute --json "select ...; select ..."
+npx void db status          # 20261201163507_magenta_catseye.sql  local: applied
+npm run typecheck
+```
+
+### What worked
+
+- `void db generate` includes the auth tables in your app's migration (`account`, `session`, `user`, `verification`) as soon as auth is enabled. There's no separate Better Auth CLI step, as the docs promise.
+- The seed can import `@auth-schema` and insert into `userTable` / `accountTable` directly, even though `defineSeed`'s `schema` argument only covers `db/schema.ts`.
+- Seeded rows: both accounts with `providerId: 'credential'` and 161-character password hashes (32 hex salt + `:` + 128 hex key). `created_at` values like `1796142924816` (ms, 2026-12-01).
+
+### Gotchas
+
+1. **`@auth-schema` doesn't exist until auth is enabled.** Before `auth.ts` existed, `.void/tsconfig.json` had no `@auth-schema` path, so `db/schema.ts` couldn't reference users. Enabling auth (importing `void/auth` anywhere, or adding `auth.ts`) plus `void prepare` generates `.void/better-auth-schema.ts`. On a fresh clone you need `void prepare` (the `postinstall` script) before anything that imports it, which the docs mention in the auth customization section.
+2. **Seeding users who can sign in means reproducing Void's password hash.** Void overrides Better Auth's hasher with its own (`node_modules/void/dist/better-auth-shared-*.mjs`, `voidAuthPassword`): `node:crypto` scrypt, `N=16384, r=16, p=1, keylen=64, maxmem=64MiB`, password NFKC-normalized, salt = 16 random bytes as hex **used as a string**, stored as `salt:key`. This is undocumented and internal, so the seed could break on a Void upgrade. The ch16 sign-in test against seeded users is the tripwire. The alternative is to POST to `/api/auth/sign-up/email` after the dev server starts, which needs a running server, so it can't live in `defineSeed`.
+3. **`void db execute` with several statements prints nothing** (by design: "SQL with several statements runs as a script without printed results"). Use `--json` to see every statement's rows.
+4. `void db seed` resets the local DB, then prints `Restart your dev server if it's running.` The dev server kept serving its old connection until I restarted it.
+5. The generated SQL creates `attachments` (which references `user`) before `user`. SQLite accepts forward FK references, and the migration applied cleanly.
+6. `defineSeed<typeof import('./schema')>` types `schema` from your schema file only, not the auth tables. Import those from `@auth-schema` yourself.
+
+### Not verified
+
+- Remote D1 (`void db migrate --remote`): needs a Cloudflare login.
