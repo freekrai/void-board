@@ -1,6 +1,6 @@
 # Build notes: Void Board (Mastering Void, Part 2)
 
-Raw material for chapters 13 to 21. Every command here was run on macOS (Darwin 27.2, arm64) on 2026-12-01 unless a section says otherwise. Nothing touched a Cloudflare account: no `void deploy`, no `void cloudflare login`, no `void connect`.
+Raw material for chapters 13 to 21. Every command here was run on macOS (Darwin 27.2, arm64) on 2026-12-01 unless a section says otherwise. The local work below never touched a Cloudflare account. The first real deploy happened afterwards, on 2026-12-01, and is recorded in its own section at the end of this file.
 
 ## Versions
 
@@ -685,3 +685,32 @@ Durable Object caveat: adding, renaming or removing a DO class on an **existing*
 - Everything that needs a Cloudflare account: deploy, provisioning, remote migrations, secrets, `void project *`, rollback and restore, real D1/R2/Queues/Cron timing, real email delivery, Workers AI.
 - Long-lived SSE behaviour on Cloudflare's edge (buffering, maximum duration, behaviour during deploys) and Durable Object costs.
 - Whether Workers Free covers every binding this app uses (Queues and email in particular). Check current Cloudflare plan limits before deploying.
+
+
+---
+
+## First deploy (2026-12-01)
+
+Run from this repo with Node 24.22.3, void 1.12.2, `CLOUDFLARE_API_TOKEN` and `CLOUDFLARE_ACCOUNT_ID` in the environment (no browser login).
+
+1. Pre-checks: `npm run check` passed, `npx void db status` showed the one migration applied locally, `npx void db generate` reported no schema changes.
+2. `CI=1 npx void deploy --platform cloudflare`: built, saved a D1 restore point before migrating and printed `void db restore --platform cloudflare --bookmark=<id>`, applied 1 migration (the non-interactive run auto-confirmed the "database may not be available during the migration" prompt), uploaded and published, then reported "D1 migrations up to date", "1 cron job scheduled", "1 queue configured" and the `https://void-board.<subdomain>.workers.dev` URL.
+3. The deploy wrote the account ID, the D1 database name and ID, and the R2 bucket into `void.lock.json`. Commit that file in your own project, as the docs say. This public repo ships the pre-deploy `void.lock.json` on purpose, so a fresh clone doesn't start from my account's resource record.
+
+### Smoke test on Cloudflare
+
+- `/` 200, signed-out `/boards` 302.
+- Sign-up (Origin header + Datastar request) returned the redirect patch; creating a board returned the redirect patch to the new board; the board page returned 200.
+- Live updates: two concurrent viewers on `/boards/<id>/live`, then a card POST (~0.44 s round trip from the client). Both streams received the new card as a patch with `id: 1`; a title of `Hello from the edge <b>&</b>` arrived escaped.
+- Replay: reconnecting with `Last-Event-ID: 0` received exactly the missed update (`id: 1`), not a snapshot.
+
+### Gotchas from the deploy
+
+- Deploying with `--platform cloudflare` does not save a target. Afterwards `void project status` and `void project logs` answered "Not logged in. Run `void account login` first." Running `void connect --platform cloudflare` once fixed both.
+- `void project status` then listed the live Worker version with 1 migration.
+- `void project logs` is a live tail. A request the app answered with a 404 page still shows as `ok`, because the Worker didn't throw.
+- `void init --github` also needs the saved target; without it: "No Void platform connected." With it, it writes `.github/workflows/void-deploy.yml` (Node `lts/*`, `npm ci`, `npx void deploy --platform cloudflare`, secret `CLOUDFLARE_API_TOKEN`).
+
+### Still not verified
+
+Real email (`void email setup` not run), real Workers AI (the fake provider is the default), the rollback drill, and how long SSE streams last on Cloudflare's edge and across deploys.
