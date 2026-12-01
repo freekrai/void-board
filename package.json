@@ -1,0 +1,35 @@
+{
+  "name": "void-board",
+  "version": "0.1.0",
+  "description": "A small team board built with Void, Hono JSX and Datastar. Companion app for the Mastering Void field guide.",
+  "private": true,
+  "type": "module",
+  "license": "MIT",
+  "author": "Roger Stringer",
+  "engines": {
+    "node": "^24.22.0 || >=26.12.0"
+  },
+  "scripts": {
+    "dev": "vite",
+    "build": "vite build",
+    "preview": "vite preview",
+    "test": "vitest run",
+    "typecheck": "void prepare && tsc --noEmit",
+    "postinstall": "void prepare"
+  },
+  "dependencies": {
+    "hono": "4.13.19"
+  },
+  "devDependencies": {
+    "typescript": "7.0.2",
+    "vite": "8.4.0",
+    "vitest": "5.1.2",
+    "void": "1.12.2"
+  },
+  "allowScripts": {
+    "better-sqlite3": false,
+    "esbuild": true,
+    "workerd": true,
+    "fsevents": false
+  }
+}
