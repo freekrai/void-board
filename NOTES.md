@@ -328,3 +328,87 @@ All user text goes through Hono JSX, which escapes text and attribute values. Th
 ### Optimistic updates: not done
 
 The plan mentioned optimistic signals. I didn't do them. Every action is a round trip that returns patches. Locally the patch arrives in a few ms. On Workers it'll be one round trip plus D1 latency (unmeasured). Datastar's `data-indicator` would be the place to show a pending state.
+
+---
+
+## ch18: live boards
+
+Goal: everyone viewing a board sees card changes without reloading. I built **two** spikes, measured both, and kept one. Tag `ch18-spikes` (commit `e2d1d41`) has both side by side (the board page picks one with `?live=a|b`). Tag `ch18` has only the winner.
+
+### Shared design (both spikes)
+
+- Mutations (create, edit, move, delete) call `notifyBoard(boardId, columns)` **after** the D1 write. The notice is tiny: `{ columns: ['todo'], at }`.
+- The board page opens one long-lived Datastar stream: `<div data-init="@get('/boards/<id>/live', {retry: 'always', retryMaxCount: 1000})">`.
+- `GET /boards/:id/live` (`requireBoard` auth) turns each notice into **fresh renders of the touched columns** (`columnPatches`: `#cards-<col>` + `#count-<col>`), re-queried from D1 per viewer. Every new connection starts with a full 3-column snapshot, so a missed event is harmless: the next connect repaints the board.
+- Why notices and not pre-rendered HTML: `void/live` caps an event at 64 KiB. A card renders to about 1.2 KB, so a column of ~50 cards would blow it. Rendering per viewer also keeps auth simple. The cost is one D1 query per touched column per viewer per change (see the load numbers).
+- `src/lib/live/sse-reader.ts` (tested): parses an upstream SSE body into frames. An `AbortSignal` cancels the reader **while a read is pending**. You need that: a locked body can't be `cancel()`ed from outside, and a `for await` loop can't be `return()`ed mid-read.
+- Patches only target `#cards-<col>` / `#count-<col>`, never the new-card form. In the browser, Grace's half-typed draft (`"grace draft"`) survived Ada's live update.
+- The server closes each stream after 5 minutes (`MAX_STREAM_MS`). Datastar's `retry: 'always'` reconnects, so no single request lives forever. I did **not** measure Cloudflare's real limits on long-lived responses. That needs a deploy.
+
+### Spike A: bridge `void/live` into a Datastar stream (`src/live.ts`, `src/lib/live/spike-a.ts` at `ch18-spikes`)
+
+- `defineLiveStream({ id: 'boards', onSubscribe })`. `onSubscribe` allows topic `board:<id>` only for members (without it, any signed-in user could subscribe to any board).
+- Publish: `live.publish('board:<id>', notice, { type: 'board' })`.
+- The bridge: `void/live`'s stream speaks its own envelope (`event: message`, `data: {"subscriptionId","topic","type","eventId","data"}`), meant for the browser helper `connectLiveStream()` from `void/live/client`. Datastar can't read that, and an API-only app has no client bundle. So the Worker route opens the live connection **server-side**: `live.connect()`, then `live.control()` to subscribe, then it reads the upstream SSE body, parses envelopes, renders patches and writes them to its own `eventStream`.
+- **Doc gap / workaround:** there's no server-side subscribe API. `connect(c)` reads `?connectionId=` (16 to 256 chars) from `c.req.raw.url`, and `control(c)` reads `{connectionId, operations}` from `c.req.raw`'s JSON body. A GET handler has neither, so I passed a minimal fake context: `{ req: { raw: syntheticRequest }, env: c.env, get: (k) => c.get(k) }`. It works because `live` only touches `ctx.req.raw`, `ctx.env` and `ctx.get('user')` (read from `node_modules/void/dist/live-*.mjs`). It's still relying on internals.
+- Subscribe **before** sending the snapshot, so nothing slips through between them.
+- `Last-Event-ID`: not usable. `void/live` doesn't set SSE `id:` fields and doesn't store events (at-most-once, by design per the docs). Every reconnect gets a snapshot instead.
+
+### Spike B: Durable State + our own stream (`durable-objects/board-feed.ts`, `src/lib/live/feed.ts`): KEPT
+
+- `defineDurableState` with persisted state `{ seq, log }` (the last 100 notices, numbered). Open `SseStream`s live in a **module-level `Map`** keyed by `context.id.toString()`, because streams can't be persisted.
+- `publish(notice)` (RPC method): `seq++`, append to the log, `stream.send()` to every open stream without awaiting, return `{ seq, listeners }`.
+- The `fetch` hook: reads `Last-Event-ID`. If every missed entry is still in the log, it replays them. Otherwise it sends `event: snapshot` with the current `seq`. Then it holds the stream open until it closes.
+- The Worker route forwards the browser's `Last-Event-ID` to `BoardFeed.get(boardId).fetch(...)`, turns frames into column patches, and puts `id: <seq>` on the **last** patch of each update, so Datastar's `last-event-id` only advances once a whole update has arrived.
+- `void prepare` added a `BOARD_FEED` binding (`BoardFeedDurableObject`, migration tag `void-durable-board-feed-v1`) to `void.lock.json`. Commit that file.
+
+### Measurements (local dev, Miniflare, one MacBook, so not production numbers)
+
+Two signed-in clients (Ada, Grace) on one board, 20 card creations by Ada, timed from POST start to the patch arriving on each stream (`scratchpad/pw/live-test.mjs`):
+
+| | A: void/live bridge | B: Durable State feed |
+| --- | --- | --- |
+| POST create-card p50 / p95 | 15.9 / 40.8 ms | 11.8 / 27.3 ms (final code: 17.8 / 34.1) |
+| Patch at both viewers p50 / p95 | 15.5 / 40.5 ms | 11.6 / 27.0 ms (final: 17.3 / 33.7) |
+| Browser: Grace sees Ada's card | 64 ms | 56 ms (final: 61 ms) |
+| Reconnect after 3 missed changes | full snapshot (6 patches) | **replay** of exactly the 3 missed updates (`#98 #99 #100`) |
+| 260 concurrent viewers on one board | **256 OK, 4 rejected `TOPIC_FULL`** | 260 OK |
+| One publish to 256/260 viewers | POST 312 ms, all 256 got it | POST 645 ms, all 260 got it |
+| 300 sequential open/close cycles | 10.4 s, **31 failed `TOPIC_FULL`** | 3.2 s, 0 failed |
+| Freed slot after 256 viewers disconnect | ~10.2 s until a 257th could subscribe | n/a (no cap) |
+| Dead stream noticed by the server side | ~10 s (subscription released) | Worker: immediately (`live.close` logged). DO: on its next write, ~10 s here (the 15 s keep-alive) |
+| Dev-server restart mid-session ("deploy") | Datastar reconnected, next change shown 2.4 s after restart | same, 2.4 s. DO `seq` survived the restart |
+| Signed-out stream | 200 + redirect script | same |
+| Non-member stream | 404 | 404 |
+
+Load caveat: the 260-viewer publish times are dominated by 260 Worker streams each re-querying D1 at once, against Miniflare's single local SQLite file. That says nothing about production D1. Delivery itself is a fan-out of small notices.
+
+### Why B won
+
+1. **No 256-viewer ceiling, and no stale-subscription window.** In A, closed connections keep their topic slot for ~10 s. A burst of reconnects (a deploy, a flaky network, people reloading) double-counts viewers and gets `TOPIC_FULL` well below 256 real people. I hit it with 31 of 300 sequential reconnects from a *single* user. The cap can't be raised (`maxSubscriptionsPerTopic` max is 256).
+2. **`Last-Event-ID` works end to end.** Datastar 1.0.5 tracks SSE `id:` and sends `last-event-id` on retry. B numbers events and replays from its log, falling back to a snapshot. With A you only ever get snapshots.
+3. **Less glue that depends on internals.** A needs the fake-context shim and an envelope parser. B is a plain `fetch` to our own object.
+4. A's `publish()` waits for delivery to every connection. B's `publish` returns after updating state; the sends go out in the background.
+
+What B costs, and what A does better:
+
+- B's Durable Object stays in memory for as long as any viewer is connected. Streaming responses don't hibernate the way WebSockets can, so expect duration charges per active board on Workers Paid (not measured).
+- B's dead-stream cleanup is lazy: the DO only finds out on its next write (a publish or the 15 s keep-alive). Harmless, but `listeners` counts are briefly wrong.
+- One object per board serializes every publish for that board. Fine for a team board, not for a 10k-viewer broadcast.
+- Durable State persists the **whole** state value after every operation (`#run` then `#persist`), with a `structuredClone` per call. Keep the log small. Notices are ~60 bytes, so 100 entries is nothing. Don't put rendered HTML in it.
+- A is less code if you don't need replay and you're under ~100 viewers per topic, and it multiplexes many topics over one connection. With a client-side bundle (`connectLiveStream`) you'd skip the server-side bridge entirely, but then you're not doing pure Datastar.
+
+### Gotchas
+
+1. **`Number(null) === 0`.** My first spike B used `Number(request.headers.get('last-event-id'))`. With no header that's `0`, which looked like "replay from 0". With an empty log nothing was sent and the stream sat open and silent. I spent a while suspecting Durable State's `fetch` (dev-only probes showed a raw `ReadableStream` and a delayed `eventStream` from the DO both streamed fine) before finding it. Parse the header with `/^\d+$/` and treat anything else as "no id". Edge cases now verified: `last-event-id: 1` (older than the log), `99999` (from the future) and `abc` all get a snapshot stamped with the current seq.
+2. **Datastar only reconnects on a clean end with `retry: 'always'`.** The default `'auto'` retries on errors only. Defaults: `retryInterval` 1 s, `retryScaler` 2, `retryMaxWait` 30 s, `retryMaxCount` 10. I set `retryMaxCount: 1000` because the 5-minute server-side close means a long session reconnects many times. (I didn't measure whether the counter resets after a successful connection.)
+3. `void/live`'s `TOPIC_FULL` reaches you as a **successful** control response: `{"accepted":true, "results":[{"ok":false, "error":{"code":"TOPIC_FULL"}}]}`. Check `results[i].ok`, not just `accepted`.
+4. In both designs, a stream handler keeps using `db` from `void/db` long after the handler returned its `Response`. That worked locally (request scope survives inside the `eventStream` callback). I couldn't verify it against production D1 sessions.
+5. `getUser()` inside `onSubscribe` is not needed. The hook gets `ctx.user` (resolved from `c.get('user')`).
+6. Durable State's `fetch` hook runs through the same serialized queue as its methods. `eventStream()` returns its `Response` immediately, so a long-lived stream does **not** block later `publish()` calls (confirmed: publishes reached open streams).
+
+### Not verified locally
+
+- How long Cloudflare keeps a streaming response open, and what happens to open streams on a real deploy or rollback. The docs say live state is dropped. Here, restarting the dev server stood in for a deploy.
+- Cost of a DO held awake by open streams.
+- Real D1 latency in `columnPatches` under fan-out.

@@ -1,4 +1,4 @@
-// Spike B: one Durable Object per board. It numbers every notice, keeps the
+// One Durable Object per board. It numbers every notice, keeps the
 // last 100 in its persisted state (for Last-Event-ID replay) and pushes them
 // to the SSE streams it holds open in memory.
 import { defineDurableState } from 'void/durable';
