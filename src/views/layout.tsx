@@ -5,10 +5,11 @@ export const DATASTAR_SRC = '/vendor/datastar-1.0.5.js';
 
 type LayoutProps = {
   title: string;
+  user?: { name: string; email: string } | null;
   children?: Child;
 };
 
-export function Layout({ title, children }: LayoutProps) {
+export function Layout({ title, user, children }: LayoutProps) {
   return (
     <>
       {raw('<!doctype html>')}
@@ -25,7 +26,22 @@ export function Layout({ title, children }: LayoutProps) {
             <a class="brand" href="/">
               Void Board
             </a>
-            <nav id="nav"></nav>
+            <nav id="nav">
+              {user ? (
+                <>
+                  <a href="/boards">Boards</a>
+                  <span class="muted">{user.name}</span>
+                  <button class="link" data-on:click="@post('/auth/sign-out')">
+                    Sign out
+                  </button>
+                </>
+              ) : (
+                <>
+                  <a href="/sign-in">Sign in</a>
+                  <a href="/sign-up">Sign up</a>
+                </>
+              )}
+            </nav>
           </header>
           <main>{children}</main>
         </body>

@@ -191,3 +191,71 @@ npm run typecheck
 ### Not verified
 
 - Remote D1 (`void db migrate --remote`): needs a Cloudflare login.
+
+---
+
+## ch16: sign-in
+
+### What I built
+
+- `GET /sign-in`, `GET /sign-up`: server-rendered forms (`src/views/auth.tsx`). Each form has `data-on:submit="@post('/auth/sign-in', {contentType: 'form'})"` and a `<p id="error-<field>">` under each field, plus `#error-form`.
+- `POST /auth/sign-in`, `POST /auth/sign-up`: `c.req.parseBody()`, then valibot (`src/lib/schemas.ts`, `src/lib/validate.ts`), then `getAuth(c).api.signInEmail / signUpEmail`. Failures return one patch per error paragraph. Success returns `redirect('/boards')`.
+- `POST /auth/sign-out`: `getAuth(c).api.signOut({ headers })`, then redirect to `/`.
+- `redirect(url)` in `src/lib/datastar.ts` (+2 tests): appends `<script data-effect="el.remove()">window.location.href = "..."</script>` to `body`, with `<` escaped as `<`.
+- `middleware/01.require-user.ts`: protects `/boards`, `/live`, `/attachments`. A plain navigation gets `302 /sign-in`. A Datastar request gets a 200 SSE redirect script.
+- `GET /boards` (placeholder): `requireAuth(c, { throwRedirect: '/sign-in' })`.
+- The layout nav shows Boards / name / Sign out when a user is passed in.
+
+### Commands
+
+```sh
+npm i --save-exact valibot@1.5.0
+npx tsc --noEmit
+curl -s -H 'datastar-request: true' -H "Origin: $B" -F email=ADA@example.com \
+  -F password=correct-horse-battery -c jar.txt $B/auth/sign-in
+curl -s -b jar.txt $B/boards
+node scratchpad/pw/auth.mjs    # browser: sign up -> /boards -> sign out -> wrong password
+```
+
+### What worked (evidence)
+
+- Unauthenticated `GET /boards`: `302 -> /sign-in`. With `datastar-request: true`: `200` + the redirect-script patch.
+- Signing in as the **seeded** user (email given as `ADA@example.com`, lower-cased by valibot) returned `set-cookie: better-auth.session_token=...; Max-Age=604800; Path=/; HttpOnly; SameSite=Lax` and `cache-control: no-store`. So the seed's hand-rolled scrypt hash is compatible with Void 1.12.2.
+- Wrong password: `<p id="error-form" class="error">Wrong email or password.</p>`. Duplicate email: `That email already has an account.` (Better Auth code `USER_ALREADY_EXISTS_USE_ANOTHER_EMAIL`).
+- Sign-out cleared `session_token`, `session_data` and `dont_remember` (Max-Age=0). `/boards` then returned 302 again.
+- Browser (Chromium + Datastar 1.0.5): sign-up with a short password showed the inline error without navigating; a valid sign-up landed on `/boards` signed in; Sign out returned to `/` with the signed-out nav; a wrong password showed the form error and stayed on `/sign-in`.
+
+### requireAuth: sync or await?
+
+**Synchronous** in 1.12.2. Source (`node_modules/void/dist/auth-*.mjs`):
+
+```js
+function requireAuth(c, options) {
+  const user = c.get("user");
+  if (!user) { /* throw HTTPException 302/303 redirect or 401 */ }
+  return user;
+}
+```
+
+Void's auth middleware runs `auth.api.getSession()` **before** your handler, on every request whose path doesn't start with `/__`, and stores the user with `c.set('user')` and in an `AsyncLocalStorage` (which is what `getUser()` reads). So:
+
+- `const user = requireAuth(c)` is correct. The auth guide and API reference agree.
+- The SSE guide's `const user = await requireAuth(c);` works too (awaiting a non-promise is harmless) but suggests a lookup that never happens there. That's a doc inconsistency, not a bug.
+- `requireAuth` reads `c.get('user')`, so it needs the context. `getUser()` takes no arguments and reads the AsyncLocalStorage store. Both reflect the session **at the start of the request**: right after `signInEmail` in the same request, `getUser()` is still `null` (the docs say so too). Redirect instead.
+- Cost: every page and API request does a session lookup (a D1 read, unless Better Auth's cookie cache is on), even for public pages.
+
+### Gotchas
+
+1. **Datastar ignores the body of any non-200 response.** In the 1.0.5 bundle: `if (status !== 200) { ...; return }` (with special handling for 204 and 3xx). My first middleware returned the redirect script with status 401, and it never ran. Datastar responses that should *do* something must be 200.
+2. **A 302 in reply to `@post` gets followed by `fetch`**, and the HTML of the page you redirect to comes back as `text/html`. Datastar 1.0.5 then *patches that HTML into the page*. That's why the middleware checks the `Datastar-Request: true` header and answers with an SSE redirect script instead.
+3. **`defineHandler.withValidator()` doesn't suit Datastar forms.** It parses JSON and form bodies (multipart and urlencoded, including `a[b]` nesting), but failures return `400 {"error":"Validation failed","issues":[...]}`, which Datastar won't render (gotcha 1). For forms, call `v.safeParse` yourself and patch the errors. I use `withValidator` for JSON APIs only.
+4. **Cookies from `auth.api` calls are forwarded only for trusted origins.** With `Origin: https://evil.example.com` the handler still ran, `signInEmail` succeeded, and my code sent the "success" redirect, but Void dropped the cookie and logged `auth: Did not send cookies set by auth.api calls on a POST request from https://evil.example.com. Add this origin to auth trustedOrigins if it should change the session.` Same-origin and no-`Origin` (curl) requests got the cookie. The default `trustedOrigins` is the request's own origin.
+5. **`better-auth` isn't a direct dependency.** Importing `isAPIError` from `better-auth/api` works only because npm hoists void's copy. I duck-type the error instead (`error.body.code`). Better Auth's sign-in failure code is `INVALID_EMAIL_OR_PASSWORD`. I map every API error to one generic message so I don't leak which emails exist. (Sign-up necessarily reveals that an email is taken.)
+6. Hono JSX attribute escaping turns `@post('/auth/sign-out')` into `@post(&#39;/auth/sign-out&#39;)` in the HTML source. Browsers unescape attributes, so Datastar sees the right expression.
+7. `data-on:submit` on a `<form>` prevents the native submit. Confirmed in the browser: the URL didn't change after a failed sign-in.
+8. Better Auth's minimum password length is 8 by default. My valibot schema enforces the same rule, so users see my message rather than Better Auth's.
+
+### Not verified
+
+- Production rate limits on auth endpoints (3 sign-ins per 10 s per IP on Cloudflare per the docs). Dev disables them (`runtime.dev !== true && cloudflareClientIp(request)` in the source).
+- `BETTER_AUTH_SECRET` handling in production. Dev uses the fixed `void-dev-better-auth-secret-1234567890` (from source). `vite preview` needs `BETTER_AUTH_SECRET` set in `.env`. See ch21.

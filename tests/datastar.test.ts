@@ -6,6 +6,7 @@ import {
   patchElements,
   patchSignals,
   readSignals,
+  redirect,
   removeElements,
 } from '../src/lib/datastar';
 
@@ -124,5 +125,18 @@ describe('readSignals', () => {
   it('returns {} for bad JSON or no signals', async () => {
     expect(await readSignals(new Request('https://example.com/x?datastar=%7B'))).toEqual({});
     expect(await readSignals(new Request('https://example.com/x'))).toEqual({});
+  });
+});
+
+describe('redirect', () => {
+  it('appends a self-removing navigation script to <body>', () => {
+    expect(redirect('/boards').data).toBe(
+      'selector body\nmode append\n' +
+        'elements <script data-effect="el.remove()">window.location.href = "/boards"</script>',
+    );
+  });
+
+  it('cannot be used to close the script tag', () => {
+    expect(redirect('/x</script><b>').data).toContain('"/x\\u003c/script>\\u003cb>"');
   });
 });

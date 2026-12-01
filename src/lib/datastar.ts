@@ -95,6 +95,19 @@ export async function readSignals<T extends Record<string, unknown>>(
   }
 }
 
+/**
+ * Datastar has no redirect event, so send a script that navigates and then
+ * removes itself (the same trick as the official SDK's executeScript).
+ */
+export function redirect(url: string, opts: EventOptions = {}): SseTextMessage {
+  // JSON.stringify quotes the URL; escaping "<" keeps "</script>" out of it.
+  const target = JSON.stringify(url).replace(/</g, '\\u003c');
+  return patchElements(
+    `<script data-effect="el.remove()">window.location.href = ${target}</script>`,
+    { ...opts, selector: 'body', mode: 'append' },
+  );
+}
+
 export function isDatastarRequest(request: Request): boolean {
   return request.headers.get('datastar-request') === 'true';
 }

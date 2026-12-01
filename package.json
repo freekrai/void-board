@@ -22,7 +22,8 @@
     "db:status": "void db status"
   },
   "dependencies": {
-    "hono": "4.13.19"
+    "hono": "4.13.19",
+    "valibot": "1.5.0"
   },
   "devDependencies": {
     "typescript": "7.0.2",
